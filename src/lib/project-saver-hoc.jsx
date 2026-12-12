@@ -84,13 +84,19 @@ const ProjectSaverHOC = function (WrappedComponent) {
             bindAll(this, [
                 'getProjectThumbnail',
                 'handleAutoSaveTimeout',
+                'handleVmProjectChanged',
                 'leavePageConfirm',
                 'saveIfChanged',
                 'tryToAutoSave',
                 'updateProjectId'
             ]);
+            // 孩子每改一下加一；保存开始和结束时各看一眼，数变了说明保存途中又有改动
+            this.changeCount = 0;
+            // 等「新作品建好 / 没建成」的人（离开编辑器前的保存）
+            this.creationWaiters = [];
         }
         componentWillMount () {
+            this.props.vm.on('PROJECT_CHANGED', this.handleVmProjectChanged);
             if (typeof window === 'object') {
                 // Note: it might be better to use a listener instead of assigning onbeforeunload;
                 // but then it'd be hard to turn this listening off in our tests
@@ -119,8 +125,11 @@ const ProjectSaverHOC = function (WrappedComponent) {
                 this.scheduleAutoSave();
             }
             // 保存失败后作品仍是「有改动」，上面的条件不会再触发：隔一个间隔自动再试，网络断一下、
-            // 电脑睡眠后会话刚过期都能自己恢复（存成功后「作品未能保存」提示会自动消失）
-            if (prevProps.isUpdating && !this.props.isUpdating && this.props.projectChanged) {
+            // 电脑睡眠后会话刚过期都能自己恢复（存成功后「作品未能保存」提示会自动消失）。
+            // 保存 / 新建成功、但途中孩子又改了东西时也一样：作品仍是「有改动」，要再排一次
+            const finishedSaving = (prevProps.isUpdating && !this.props.isUpdating) ||
+                (prevProps.isCreatingNew && !this.props.isCreatingNew);
+            if (finishedSaving && this.props.projectChanged) {
                 this.scheduleAutoSave();
             }
             if (this.props.isUpdating && !prevProps.isUpdating) {
@@ -161,6 +170,7 @@ const ProjectSaverHOC = function (WrappedComponent) {
             }
         }
         componentWillUnmount () {
+            this.props.vm.removeListener('PROJECT_CHANGED', this.handleVmProjectChanged);
             this.clearAutoSaveTimeout();
             // Cant unset the beforeunload because it might no longer belong to this component
             // i.e. if another of this component has been mounted before this one gets unmounted
@@ -172,6 +182,10 @@ const ProjectSaverHOC = function (WrappedComponent) {
             if (typeof window === 'object' && window.scratch && window.scratch.saveIfChanged === this.saveIfChanged) {
                 delete window.scratch.saveIfChanged;
             }
+        }
+        handleVmProjectChanged () {
+            // 和 vm-listener-hoc 同一个口径：全屏、只看不改时舞台上的拖动不算改动
+            if (this.props.shouldCountProjectChanges) this.changeCount += 1;
         }
         leavePageConfirm (e) {
             if (this.props.projectChanged) {
@@ -206,22 +220,62 @@ const ProjectSaverHOC = function (WrappedComponent) {
         }
         /**
          * Save unsaved changes right away, after any save that is already in flight.
-         * New projects are created by componentDidUpdate on the first change, so only
-         * projects that already have an id are saved here.
-         * @return {Promise<boolean>} resolves true when a save was performed.
+         * A new project is normally created by componentDidUpdate on its first change;
+         * if that creation failed (offline, expired session) the project still has no id,
+         * and it is created here - otherwise leaving the editor would silently drop it.
+         * @return {Promise<boolean>} resolves true when a save was performed; rejects when it failed.
          */
         saveIfChanged () {
-            const pending = this.pendingStore || Promise.resolve();
-            return pending.catch(() => null).then(() => {
-                if (!this.props.projectChanged || !this.props.isShowingSaveableOnLeave || !this.props.reduxProjectId) {
-                    return false;
-                }
-                return this.storeProject(this.props.reduxProjectId).then(() => true, err => {
-                    // 留在编辑器里时自动保存接着试（storeProject 开头清掉了定时器）
-                    this.scheduleAutoSave();
-                    throw err;
+            // 存上去的是开始保存那一刻的内容；存的途中又有改动就再存一遍，最多两遍
+            const attempt = retriesLeft => {
+                const pending = this.pendingStore || Promise.resolve();
+                return pending.catch(() => null).then(() => {
+                    if (!this.props.projectChanged) return false;
+                    let saving = null;
+                    if (this.props.isShowingSaveableOnLeave && this.props.reduxProjectId) {
+                        saving = this.storeProject(this.props.reduxProjectId);
+                    } else if (this.shouldCreateOnServer(this.props)) {
+                        saving = this.createProjectNow();
+                    }
+                    if (!saving) return false;
+                    return saving.then(() => {
+                        if (this.props.projectChanged && retriesLeft > 0) {
+                            return attempt(retriesLeft - 1).then(() => true);
+                        }
+                        return true;
+                    });
                 });
+            };
+            return attempt(1).then(saved => {
+                if (this.props.projectChanged) this.scheduleAutoSave();
+                return saved;
+            }, err => {
+                // 留在编辑器里时自动保存接着试（storeProject 开头清掉了定时器）
+                this.scheduleAutoSave();
+                throw err;
             });
+        }
+        /**
+         * Create the shown project on the server now, through the same path the first
+         * change takes (CREATING_NEW -> createNewProjectToStorage).
+         * @return {Promise} resolves once the project has an id; rejects when creating failed.
+         */
+        createProjectNow () {
+            return new Promise((resolve, reject) => {
+                this.creationWaiters.push({resolve, reject});
+                this.props.onCreateProject();
+                // 状态没有进「正在创建」（别处同时改了状态）就别让调用方干等
+                setTimeout(() => {
+                    if (!this.pendingStore && !this.props.isCreatingNew) {
+                        this.settleCreation(false, new Error('project was not created'));
+                    }
+                }, 0);
+            });
+        }
+        settleCreation (created, err) {
+            const waiters = this.creationWaiters;
+            this.creationWaiters = [];
+            waiters.forEach(waiter => (created ? waiter.resolve() : waiter.reject(err)));
         }
         isShowingCreatable (props) {
             return props.canCreateNew && props.isShowingWithoutId;
@@ -252,10 +306,12 @@ const ProjectSaverHOC = function (WrappedComponent) {
                 .then(response => {
                     this.props.onCreatedProject(response.id.toString(), this.props.loadingState);
                     this.updateProjectId(response.id.toString());
+                    this.settleCreation(true);
                 })
                 .catch(err => {
                     this.props.onShowAlert('creatingError');
                     this.props.onProjectError(err);
+                    this.settleCreation(false, err);
                 });
         }
         createCopyToStorage () {
@@ -307,6 +363,7 @@ const ProjectSaverHOC = function (WrappedComponent) {
             // we just finished saving).
             // Hardware projects additionally carry a Python code snapshot in
             // meta so the platform can show a blocks/code dual view (FUN-001C).
+            const changeCountAtSnapshot = this.changeCount;
             const savedVMState = attachPythonSnapshot(this.props.vm.toJSON());
             const stored = Promise.all(this.props.vm.assets
                 .filter(asset => !asset.clean)
@@ -328,7 +385,11 @@ const ProjectSaverHOC = function (WrappedComponent) {
             )
                 .then(() => this.props.onUpdateProjectData(projectId, savedVMState, requestParams))
                 .then(response => {
-                    this.props.onSetProjectUnchanged();
+                    // 存上去的是上面取快照那一刻的内容（传素材、传作品要花时间）。这期间孩子又改了东西的话，
+                    // 作品仍然是「有改动」——标成「没有改动」的话那些改动既不会自动保存，离开编辑器前也不会再存
+                    if (this.changeCount === changeCountAtSnapshot) {
+                        this.props.onSetProjectUnchanged();
+                    }
                     const id = response.id.toString();
                     if (id) {
                         this.storeProjectThumbnail(id);
@@ -438,6 +499,7 @@ const ProjectSaverHOC = function (WrappedComponent) {
                 reduxProjectId,
                 reduxProjectTitle,
                 setAutoSaveTimeoutId: setAutoSaveTimeoutIdProp,
+                shouldCountProjectChanges,
                 /* eslint-enable no-unused-vars */
                 ...componentProps
             } = this.props;
@@ -492,6 +554,7 @@ const ProjectSaverHOC = function (WrappedComponent) {
         reduxProjectId: PropTypes.oneOfType([PropTypes.string, PropTypes.number]),
         reduxProjectTitle: PropTypes.string,
         setAutoSaveTimeoutId: PropTypes.func.isRequired,
+        shouldCountProjectChanges: PropTypes.bool,
         vm: PropTypes.instanceOf(VM).isRequired
     };
     ProjectSaverComponent.defaultProps = {
@@ -505,6 +568,7 @@ const ProjectSaverHOC = function (WrappedComponent) {
     const mapStateToProps = state => {
         const loadingState = state.scratchGui.projectState.loadingState;
         const isShowingWithId = getIsShowingWithId(loadingState);
+        const mode = state.scratchGui.mode || {};
         return {
             autoSaveIntervalSecs: configuredAutosaveInterval(),
             autoSaveTimeoutId: state.scratchGui.timeout.autoSaveTimeoutId,
@@ -526,6 +590,8 @@ const ProjectSaverHOC = function (WrappedComponent) {
             projectChanged: state.scratchGui.projectChanged,
             reduxProjectId: state.scratchGui.projectState.projectId,
             reduxProjectTitle: state.scratchGui.projectTitle,
+            // 同 vm-listener-hoc 的 shouldUpdateProjectChanged
+            shouldCountProjectChanges: !mode.isFullScreen && !mode.isPlayerOnly,
             vm: state.scratchGui.vm,
             canCreateNew: !!state.session.session.user.username
             // canSave: state.session.session.user.username ? true:false

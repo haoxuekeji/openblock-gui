@@ -723,5 +723,248 @@ describe('projectSaverHOC', () => {
             mounted.unmount();
             expect(window.scratch.saveIfChanged).toBeUndefined();
         });
+
+        test('saves once more when the project was edited while the first save was in flight', async () => {
+            const {mounted, mockedStoreProject} = mountSaver({isShowingSaveableOnLeave: true, projectChanged: true});
+            // 第一遍存完作品仍是「有改动」（途中又改了），第二遍存完才干净
+            mockedStoreProject
+                .mockImplementationOnce(() => Promise.resolve({id: 42}))
+                .mockImplementationOnce(() => {
+                    mounted.setProps({projectChanged: false});
+                    return Promise.resolve({id: 42});
+                });
+            await expect(window.scratch.saveIfChanged()).resolves.toBe(true);
+            expect(mockedStoreProject).toHaveBeenCalledTimes(2);
+            mounted.unmount();
+        });
+
+        test('gives up after two rounds when edits keep coming, and leaves autosave scheduled', async () => {
+            const setTimeoutId = jest.fn();
+            const {mounted, mockedStoreProject} = mountSaver({
+                isShowingSaveable: true,
+                isShowingSaveableOnLeave: true,
+                projectChanged: true,
+                setAutoSaveTimeoutId: setTimeoutId
+            });
+            await expect(window.scratch.saveIfChanged()).resolves.toBe(true);
+            expect(mockedStoreProject).toHaveBeenCalledTimes(2);
+            expect(setTimeoutId).toHaveBeenCalled();
+            mounted.unmount();
+        });
+
+        // 新作品第一次创建没成功（断网等）：作品有改动、但还没有编号
+        const mountUncreated = storeImplementation => {
+            const Component = () => <div />;
+            const WrappedComponent = projectSaverHOC(Component);
+            const mockedStoreProject = jest.fn(storeImplementation);
+            WrappedComponent.WrappedComponent.prototype.storeProject = mockedStoreProject;
+            const calls = {alerts: [], errors: [], created: []};
+            let mounted = null;
+            // 假的 redux：状态机进「正在创建」、建好以后带上编号
+            const onCreateProject = jest.fn(() => mounted.setProps({
+                isCreatingNew: true,
+                isShowingWithoutId: false,
+                loadingState: LoadingState.CREATING_NEW
+            }));
+            const onCreatedProject = jest.fn(id => {
+                calls.created.push(id);
+                mounted.setProps({
+                    isCreatingNew: false,
+                    isShowingWithId: true,
+                    isShowingSaveableOnLeave: true,
+                    loadingState: LoadingState.SHOWING_WITH_ID,
+                    projectChanged: false,
+                    reduxProjectId: id
+                });
+            });
+            const onProjectError = jest.fn(err => {
+                calls.errors.push(err);
+                mounted.setProps({
+                    isCreatingNew: false,
+                    isShowingWithoutId: true,
+                    loadingState: LoadingState.SHOWING_WITHOUT_ID
+                });
+            });
+            const onShowAlert = jest.fn(alert => calls.alerts.push(alert));
+            mounted = mount(
+                <WrappedComponent
+                    canCreateNew
+                    isShowingWithoutId
+                    projectChanged
+                    isCreatingNew={false}
+                    isShowingWithId={false}
+                    loadingState={LoadingState.SHOWING_WITHOUT_ID}
+                    reduxProjectTitle="我的小游戏"
+                    store={store}
+                    vm={vm}
+                    onCreateProject={onCreateProject}
+                    onCreatedProject={onCreatedProject}
+                    onProjectError={onProjectError}
+                    onShowAlert={onShowAlert}
+                />
+            );
+            return {mounted, mockedStoreProject, onCreateProject, calls};
+        };
+
+        test('creates a changed project that has no id yet (its first creation failed)', async () => {
+            const {mounted, mockedStoreProject, onCreateProject, calls} =
+                mountUncreated(() => Promise.resolve({id: 77}));
+            await expect(window.scratch.saveIfChanged()).resolves.toBe(true);
+            expect(onCreateProject).toHaveBeenCalledTimes(1);
+            expect(mockedStoreProject).toHaveBeenCalledTimes(1);
+            expect(mockedStoreProject).toHaveBeenCalledWith(null, {title: '我的小游戏'});
+            expect(calls.created).toEqual(['77']);
+            mounted.unmount();
+        });
+
+        test('rejects when the project still cannot be created, so the platform can warn', async () => {
+            const {mounted, onCreateProject, calls} =
+                mountUncreated(() => Promise.reject(new Error('offline')));
+            let error = null;
+            try {
+                await window.scratch.saveIfChanged();
+            } catch (e) {
+                error = e;
+            }
+            expect(error && error.message).toBe('offline');
+            expect(onCreateProject).toHaveBeenCalledTimes(1);
+            expect(calls.alerts).toEqual(['creatingError']);
+            expect(calls.created).toEqual([]);
+            mounted.unmount();
+        });
+
+        test('does not create an unchanged new project', async () => {
+            const {mounted, onCreateProject} = mountUncreated(() => Promise.resolve({id: 77}));
+            mounted.setProps({projectChanged: false});
+            await expect(window.scratch.saveIfChanged()).resolves.toBe(false);
+            expect(onCreateProject).not.toHaveBeenCalled();
+            mounted.unmount();
+        });
+    });
+
+    describe('edits made while a save is in flight', () => {
+        // 真的 storeProject：取快照 → 传素材 → 传作品（这里由用例决定什么时候「传完」）
+        const mountSaving = props => {
+            const Component = () => <div />;
+            const WrappedComponent = projectSaverHOC(Component);
+            const onSetProjectUnchanged = jest.fn();
+            let finishUpload = null;
+            const onUpdateProjectData = jest.fn(() => new Promise(resolve => {
+                finishUpload = () => resolve({id: 42});
+            }));
+            const mounted = mount(
+                <WrappedComponent
+                    isShowingWithId
+                    projectChanged
+                    loadingState={LoadingState.SHOWING_WITH_ID}
+                    reduxProjectId="42"
+                    store={store}
+                    vm={vm}
+                    onSetProjectUnchanged={onSetProjectUnchanged}
+                    onUpdateProjectData={onUpdateProjectData}
+                    {...props}
+                />
+            );
+            const saver = mounted.find('ProjectSaverComponent').instance();
+            const startSave = async () => {
+                const saving = saver.storeProject('42');
+                // 素材（这里没有）传完以后才发作品
+                await Promise.resolve();
+                await Promise.resolve();
+                expect(onUpdateProjectData).toHaveBeenCalledTimes(1);
+                return saving;
+            };
+            return {mounted, onSetProjectUnchanged, onUpdateProjectData, startSave, finishUpload: () => finishUpload()};
+        };
+
+        test('a save with no edits in between marks the project unchanged', async () => {
+            const {mounted, onSetProjectUnchanged, startSave, finishUpload} = mountSaving({});
+            vm.runtime.emitProjectChanged(); // 保存前的改动：在快照里
+            const saving = startSave();
+            await Promise.resolve();
+            await Promise.resolve();
+            finishUpload();
+            await saving;
+            expect(onSetProjectUnchanged).toHaveBeenCalledTimes(1);
+            mounted.unmount();
+        });
+
+        test('an edit during the save keeps the project marked as changed', async () => {
+            const {mounted, onSetProjectUnchanged, startSave, finishUpload} = mountSaving({});
+            const saving = startSave();
+            await Promise.resolve();
+            await Promise.resolve();
+            vm.runtime.emitProjectChanged(); // 作品正在往服务器传，孩子又拖了一块积木
+            finishUpload();
+            await saving;
+            expect(onSetProjectUnchanged).not.toHaveBeenCalled();
+
+            // 下一次保存途中没有改动：这回才算存干净了
+            const {onUpdateProjectData} = mounted.find('ProjectSaverComponent').props();
+            let finishSecond = null;
+            onUpdateProjectData.mockImplementation(() => new Promise(resolve => {
+                finishSecond = () => resolve({id: 42});
+            }));
+            const second = mounted.find('ProjectSaverComponent').instance()
+                .storeProject('42');
+            await Promise.resolve();
+            await Promise.resolve();
+            finishSecond();
+            await second;
+            expect(onSetProjectUnchanged).toHaveBeenCalledTimes(1);
+            mounted.unmount();
+        });
+
+        test('dragging things around in fullscreen during the save does not count as an edit', async () => {
+            const {mounted, onSetProjectUnchanged, startSave, finishUpload} =
+                mountSaving({shouldCountProjectChanges: false});
+            const saving = startSave();
+            await Promise.resolve();
+            await Promise.resolve();
+            vm.runtime.emitProjectChanged();
+            finishUpload();
+            await saving;
+            expect(onSetProjectUnchanged).toHaveBeenCalledTimes(1);
+            mounted.unmount();
+        });
+
+        test('stops listening to the vm when the editor unmounts', () => {
+            const before = vm.listenerCount('PROJECT_CHANGED');
+            const {mounted} = mountSaving({});
+            expect(vm.listenerCount('PROJECT_CHANGED')).toBe(before + 1);
+            mounted.unmount();
+            expect(vm.listenerCount('PROJECT_CHANGED')).toBe(before);
+        });
+    });
+
+    test('a new project edited while it was being created is saved again after the interval', () => {
+        const Component = () => <div />;
+        const WrappedComponent = projectSaverHOC(Component);
+        const mockedAutoUpdate = jest.fn();
+        const mockedStoreProject = jest.fn(() => new Promise(() => {}));
+        WrappedComponent.WrappedComponent.prototype.storeProject = mockedStoreProject;
+        const mounted = mount(
+            <WrappedComponent
+                isCreatingNew
+                projectChanged
+                isShowingSaveable={false}
+                isShowingWithId={false}
+                loadingState={LoadingState.CREATING_NEW}
+                store={store}
+                vm={vm}
+                onAutoUpdateProject={mockedAutoUpdate}
+            />
+        );
+        // 建好了，但建的途中又有改动：作品仍是「有改动」
+        mounted.setProps({
+            isCreatingNew: false,
+            isShowingSaveable: true,
+            isShowingWithId: true,
+            loadingState: LoadingState.SHOWING_WITH_ID,
+            reduxProjectId: '77'
+        });
+        jest.runAllTimers();
+        expect(mockedAutoUpdate).toHaveBeenCalledTimes(1);
+        mounted.unmount();
     });
 });
