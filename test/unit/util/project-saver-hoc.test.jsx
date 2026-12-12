@@ -644,9 +644,14 @@ describe('projectSaverHOC', () => {
         const mountSaver = props => {
             const Component = () => <div />;
             const WrappedComponent = projectSaverHOC(Component);
-            const mockedStoreProject = jest.fn(() => Promise.resolve({id: 42}));
+            let mounted = null;
+            // 和真的 storeProject 一样：存完（途中没有新改动）作品就不再是「有改动」
+            const mockedStoreProject = jest.fn(() => {
+                mounted.setProps({projectChanged: false});
+                return Promise.resolve({id: 42});
+            });
             WrappedComponent.WrappedComponent.prototype.storeProject = mockedStoreProject;
-            const mounted = mount(
+            mounted = mount(
                 <WrappedComponent
                     isShowingWithId
                     loadingState={LoadingState.SHOWING_WITH_ID}
@@ -738,7 +743,7 @@ describe('projectSaverHOC', () => {
             mounted.unmount();
         });
 
-        test('gives up after two rounds when edits keep coming, and leaves autosave scheduled', async () => {
+        test('after two rounds with edits still coming it does not claim the project is saved', async () => {
             const setTimeoutId = jest.fn();
             const {mounted, mockedStoreProject} = mountSaver({
                 isShowingSaveable: true,
@@ -746,8 +751,17 @@ describe('projectSaverHOC', () => {
                 projectChanged: true,
                 setAutoSaveTimeoutId: setTimeoutId
             });
-            await expect(window.scratch.saveIfChanged()).resolves.toBe(true);
+            // 存 A 的时候改成 B，补存 B 的时候又改成 C：C 没存上，作品仍是「有改动」
+            mockedStoreProject.mockImplementation(() => Promise.resolve({id: 42}));
+            let error = null;
+            try {
+                await window.scratch.saveIfChanged();
+            } catch (e) {
+                error = e;
+            }
+            expect(error && error.code).toBe('changed-while-saving');
             expect(mockedStoreProject).toHaveBeenCalledTimes(2);
+            // 留在编辑器里的话，自动保存接着排
             expect(setTimeoutId).toHaveBeenCalled();
             mounted.unmount();
         });

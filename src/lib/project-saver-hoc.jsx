@@ -223,7 +223,9 @@ const ProjectSaverHOC = function (WrappedComponent) {
          * A new project is normally created by componentDidUpdate on its first change;
          * if that creation failed (offline, expired session) the project still has no id,
          * and it is created here - otherwise leaving the editor would silently drop it.
-         * @return {Promise<boolean>} resolves true when a save was performed; rejects when it failed.
+         * @return {Promise<boolean>} resolves true when everything is saved, false when there was
+         * nothing to save; rejects when saving failed, or (err.code === 'changed-while-saving') when
+         * the project is still being edited after two rounds and the latest edits are not saved.
          */
         saveIfChanged () {
             // 存上去的是开始保存那一刻的内容；存的途中又有改动就再存一遍，最多两遍
@@ -247,7 +249,14 @@ const ProjectSaverHOC = function (WrappedComponent) {
                 });
             };
             return attempt(1).then(saved => {
-                if (this.props.projectChanged) this.scheduleAutoSave();
+                if (saved && this.props.projectChanged) {
+                    // 存了两遍孩子还在改，最后这点改动没存上：不能回「存好了」——平台会直接放行离开。
+                    // 照实拒绝，让平台问孩子是留下来还是就这样离开
+                    this.scheduleAutoSave();
+                    const err = new Error('project changed again while it was being saved');
+                    err.code = 'changed-while-saving';
+                    throw err;
+                }
                 return saved;
             }, err => {
                 // 留在编辑器里时自动保存接着试（storeProject 开头清掉了定时器）
